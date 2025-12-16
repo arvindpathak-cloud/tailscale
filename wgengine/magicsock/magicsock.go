@@ -181,6 +181,7 @@ type Conn struct {
 	syncPub               *eventbus.Publisher[syncPoint]
 	allocRelayEndpointPub *eventbus.Publisher[UDPRelayAllocReq]
 	portUpdatePub         *eventbus.Publisher[router.PortUpdate]
+	tsmpSendPub           *eventbus.Publisher[SendTSMPDiscoAdvertisement]
 
 	// pconn4 and pconn6 are the underlying UDP sockets used to
 	// send/receive packets for wireguard and other magicsock
@@ -691,6 +692,7 @@ func NewConn(opts Options) (*Conn, error) {
 	c.syncPub = eventbus.Publish[syncPoint](ec)
 	c.allocRelayEndpointPub = eventbus.Publish[UDPRelayAllocReq](ec)
 	c.portUpdatePub = eventbus.Publish[router.PortUpdate](ec)
+	c.tsmpSendPub = eventbus.Publish[SendTSMPDiscoAdvertisement](ec)
 	eventbus.SubscribeFunc(ec, c.onPortMapChanged)
 	eventbus.SubscribeFunc(ec, c.onFilterUpdate)
 	eventbus.SubscribeFunc(ec, c.onNodeViewsUpdate)
@@ -1241,7 +1243,8 @@ func (c *Conn) DiscoPublicKey() key.DiscoPublic {
 
 // RotateDiscoKey generates a new discovery key pair and updates the connection
 // to use it. This invalidates all existing disco sessions and will cause peers
-// to re-establish discovery sessions with the new key.
+// to re-establish discovery sessions with the new key. Addtionally, the
+// LastTSMPDiscoAdvertisement on all endpoints is reset to 0.
 //
 // This is primarily for debugging and testing purposes, a future enhancement
 // should provide a mechanism for seamless rotation by supporting short term use
@@ -1261,6 +1264,9 @@ func (c *Conn) RotateDiscoKey() {
 
 	if connCtx != nil {
 		c.ReSTUN("disco-key-rotation")
+	}
+	for _, endpoint := range c.peerMap.byEpAddr {
+		endpoint.ep.LastTSMPDiscoAdvertisement = 0
 	}
 }
 
@@ -2644,6 +2650,11 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 		// (if UDP is blocked). Good enough for now.
 		go c.ReSTUN("refresh-for-peering")
 		return
+	}
+
+	if de.LastTSMPDiscoAdvertisement == 0 {
+		c.sendTSMPDiscoAdvert(de.nodeAddr)
+		de.LastTSMPDiscoAdvertisement = mono.Now()
 	}
 
 	eps := make([]netip.AddrPort, 0, len(c.lastEndpoints))
@@ -4305,4 +4316,14 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 	c.peerMap.upsertEndpoint(ep, oldDiscoKey)
 	c.logf("magicsock: updated disco key for peer %v to %v", nodeKey.ShortString(), discoKey.ShortString())
 	metricTSMPDiscoKeyAdvertisementApplied.Add(1)
+}
+
+type SendTSMPDiscoAdvertisement struct {
+	EpAddr netip.Addr
+}
+
+func (c *Conn) sendTSMPDiscoAdvert(addr netip.Addr) {
+	c.tsmpSendPub.Publish(SendTSMPDiscoAdvertisement{
+		EpAddr: addr,
+	})
 }
